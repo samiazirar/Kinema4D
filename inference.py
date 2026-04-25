@@ -161,41 +161,22 @@ def save_pointmap(latents, save_path, image_path=None, mode='xyz', save_latent=T
         torch.save(xyz_latent, xyz_path)
 
 def load_mp4_to_numpy(file_path, target_size=None, max_frames=None):
-    cap = cv2.VideoCapture(file_path)
-    
-    if not cap.isOpened():
-        raise ValueError(f"can not open file: {file_path}")
-    
-    frames = []
-    frame_count = 0
-    
-    while True:
-        ret, frame = cap.read()
-        
-        if not ret:
-            break
-        
-        if max_frames is not None and frame_count >= max_frames:
-            break
-        
-        if target_size is not None:
-            frame = cv2.resize(frame, target_size)
-        
-        frames.append(frame)
-        frame_count += 1
-    
-    cap.release()
-    
+    # Use imageio because cv2.VideoCapture in some container builds (e.g. NGC
+    # PyTorch's bundled OpenCV) is compiled with FFMPEG=NO and silently fails
+    # to open valid MP4 files. imageio bundles its own FFmpeg and is already
+    # used elsewhere in this file to write outputs.
+    frames = imageio.mimread(file_path, memtest="1024MB")
+
     if len(frames) == 0:
         raise ValueError(f"no frame is readed from: {file_path}")
-    
-    video_array = np.array(frames)
-    
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    
-    return video_array
+
+    if max_frames is not None:
+        frames = frames[:max_frames]
+
+    if target_size is not None:
+        frames = [cv2.resize(f, target_size) for f in frames]
+
+    return np.array(frames)
 
 
 def main(args):

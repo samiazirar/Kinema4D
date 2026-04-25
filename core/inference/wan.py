@@ -3,6 +3,7 @@ from typing import Literal, Optional
 import os
 import shutil
 import numpy as np
+import imageio
 
 import torch
 from PIL import Image
@@ -27,41 +28,21 @@ RESOLUTION_MAP = {
 }
 
 def load_mp4_to_numpy(file_path, target_size=None, max_frames=None):
-    cap = cv2.VideoCapture(file_path)
-    
-    if not cap.isOpened():
-        raise ValueError(f"can not open file: {file_path}")
-    
-    frames = []
-    frame_count = 0
-    
-    while True:
-        ret, frame = cap.read()
-        
-        if not ret:
-            break
-        
-        if max_frames is not None and frame_count >= max_frames:
-            break
-        
-        if target_size is not None:
-            frame = cv2.resize(frame, target_size)
-        
-        frames.append(frame)
-        frame_count += 1
-    
-    cap.release()
-    
+    # See note in inference.py: cv2.VideoCapture has no FFMPEG backend in the
+    # NGC-derived container build, so we read with imageio (already used to
+    # write outputs).
+    frames = imageio.mimread(file_path, memtest="1024MB")
+
     if len(frames) == 0:
         raise ValueError(f"no frame is readed from: {file_path}")
-    
-    video_array = np.array(frames)
-    
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    
-    return video_array
+
+    if max_frames is not None:
+        frames = frames[:max_frames]
+
+    if target_size is not None:
+        frames = [cv2.resize(f, target_size) for f in frames]
+
+    return np.array(frames)
 
 def mp4_array_to_binary_mask(video_array):
 
