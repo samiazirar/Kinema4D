@@ -172,7 +172,7 @@ def generate_video(
         from core.finetune.models.wan_i2v.sft_trainer import WanHBHImageToVideoPipeline
         pipe = WanHBHImageToVideoPipeline.from_pretrained(model_path, image_encoder=image_encoder, transformer=transformer, torch_dtype=dtype)
         image = load_image(image=image_or_video_path)
-    elif generate_type == "wan-i2v-demb-samerope-act":
+    elif generate_type == "i2vwbw-demb-samerope-act":
         from core.finetune.models.wan_i2v.demb_samerope_trainer_act import WanSameRopeWBWImageToVideoPipeline
         pipe = WanSameRopeWBWImageToVideoPipeline.from_pretrained(model_path, image_encoder=image_encoder, transformer=transformer, torch_dtype=dtype)
         image_path = image_or_video_path.replace("videos", "first_frames")
