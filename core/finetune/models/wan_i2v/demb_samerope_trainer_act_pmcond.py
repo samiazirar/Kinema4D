@@ -850,11 +850,11 @@ class WanI2VDembSameRopeTrainer_act_pmcond(Trainer):
 
     @override
     def compute_loss(self, batch) -> torch.Tensor:
-        # Force math SDPA backend (not cuDNN). cuDNN SDPA backward has known
-        # numerical issues with non-standard strides in this model and was
-        # producing NaN gradients on the very first backward pass — see
-        # "cuDNN SDPA backward got grad_output.strides() != output.strides()"
-        # warnings in earlier runs. The math kernel is slower but stable.
+        # cuDNN SDPA backward has a stride-handling bug in this PyTorch+cuDNN
+        # combo that emits NaN gradients on the very first backward through
+        # this model's rotary-rotated Q/K (we tested cuDNN with .contiguous()
+        # on Q/K — still NaN). Force the math backend; ~30% slower per step
+        # but numerically stable.
         import torch.backends.cuda as _bcuda
         _bcuda.enable_cudnn_sdp(False)
         _bcuda.enable_flash_sdp(True)
