@@ -507,6 +507,23 @@ class WanTransformer3DModelDembSameRope(WanTransformer3DModel, ModelMixin):
                         module.bias = nn.Parameter(torch.zeros(module.bias.shape, dtype=model.dtype, device=model.device))
                         nn.init.zeros_(module.bias)
                 
+            # Force zero-init for the arm-conditioning projections so they do
+            # NOT perturb the pretrained Wan + 4DNeX LoRA at the very first
+            # forward pass. The earlier conditional block above only zeros these
+            # weights when they are loaded as torch.meta — but for newly-defined
+            # parameters that are *not* in the pretrained checkpoint, HF
+            # materialises them with default kaiming/uniform init instead, so
+            # the meta gate never fires. The kaiming weights inject ~O(1)
+            # signal into channels that the frozen pretrained K/V projections
+            # were tuned for text, which overflows bf16 attention at low
+            # diffusion timesteps and produces NaN at step 2 of training.
+            for _name, _mod in model.named_modules():
+                if ("arm_cond_proj" in _name) or ("arm_patch_proj" in _name):
+                    if hasattr(_mod, "weight") and isinstance(_mod.weight, torch.Tensor):
+                        _mod.weight.data.zero_()
+                    if hasattr(_mod, "bias") and isinstance(_mod.bias, torch.Tensor):
+                        _mod.bias.data.zero_()
+                    logger.info(f"Zero-init enforced on {_name} (weight + bias).")
             logger.info("Loaded Custom Model checkpoint directly.")
             return model
         except Exception as e:
@@ -833,6 +850,16 @@ class WanI2VDembSameRopeTrainer_act_pmcond(Trainer):
 
     @override
     def compute_loss(self, batch) -> torch.Tensor:
+        # Force math SDPA backend (not cuDNN). cuDNN SDPA backward has known
+        # numerical issues with non-standard strides in this model and was
+        # producing NaN gradients on the very first backward pass — see
+        # "cuDNN SDPA backward got grad_output.strides() != output.strides()"
+        # warnings in earlier runs. The math kernel is slower but stable.
+        import torch.backends.cuda as _bcuda
+        _bcuda.enable_cudnn_sdp(False)
+        _bcuda.enable_flash_sdp(True)
+        _bcuda.enable_mem_efficient_sdp(True)
+        _bcuda.enable_math_sdp(True)
         prompt_embedding = batch["prompt_embedding"].to(self.components.transformer.dtype)
         latent = batch["encoded_videos"].to(self.components.transformer.dtype) # rgb image and point map concated at width dim, so will not break the original linear proj of rgb image
         images = batch["images"] # the first-frame image and uniform pointmap concated at width dim
