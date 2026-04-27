@@ -113,7 +113,18 @@ def generate_video(
             from core.finetune.models.wan_i2v.demb_samerope_trainer_act import WanTransformer3DModelDembSameRope
             transformer = WanTransformer3DModelDembSameRope.from_pretrained(sft_path, torch_dtype=dtype)
             assert lora_path is not None, "Lora path is required for i2vwbw-demb-samerope"
-            
+
+            updated_state_dict = transformer.state_dict().copy()
+            added_dict = load_file(os.path.join(lora_path,"added_weights.safetensors"))
+            for k, v in added_dict.items():
+                updated_state_dict[k] = v.to(transformer.device, transformer.dtype)
+                print(f"Loaded {k} from {lora_path}")
+            transformer.load_state_dict(updated_state_dict, strict=False)
+        elif generate_type == "i2vwbw-demb-samerope-act-pmcond":
+            from core.finetune.models.wan_i2v.demb_samerope_trainer_act_pmcond import WanTransformer3DModelDembSameRope
+            transformer = WanTransformer3DModelDembSameRope.from_pretrained(sft_path, torch_dtype=dtype)
+            assert lora_path is not None, "Lora path is required for i2vwbw-demb-samerope-act-pmcond"
+
             updated_state_dict = transformer.state_dict().copy()
             added_dict = load_file(os.path.join(lora_path,"added_weights.safetensors"))
             for k, v in added_dict.items():
@@ -153,8 +164,11 @@ def generate_video(
         from core.finetune.models.wan_i2v.sft_trainer import WanHBHImageToVideoPipeline
         pipe = WanHBHImageToVideoPipeline.from_pretrained(model_path, image_encoder=image_encoder, transformer=transformer, torch_dtype=dtype)
         image = load_image(image=image_or_video_path)
-    elif generate_type == "i2vwbw-demb-samerope-act":
-        from core.finetune.models.wan_i2v.demb_samerope_trainer_act import WanSameRopeWBWImageToVideoPipeline
+    elif generate_type in ("i2vwbw-demb-samerope-act", "i2vwbw-demb-samerope-act-pmcond"):
+        if generate_type == "i2vwbw-demb-samerope-act-pmcond":
+            from core.finetune.models.wan_i2v.demb_samerope_trainer_act_pmcond import WanSameRopeWBWImageToVideoPipeline
+        else:
+            from core.finetune.models.wan_i2v.demb_samerope_trainer_act import WanSameRopeWBWImageToVideoPipeline
         pipe = WanSameRopeWBWImageToVideoPipeline.from_pretrained(model_path, image_encoder=image_encoder, transformer=transformer, torch_dtype=dtype)
         image_path = image_or_video_path.replace("videos", "first_frames")
         image_path = image_path.replace("mp4", "png")
@@ -167,7 +181,7 @@ def generate_video(
         encoded_arm_pm_path = encoded_arm_pm_path.replace("mp4", "pt")
 
         prompt = ''
-        
+
         # Load robot arm video/latents and get mask
         arm_loaded = load_file(encoded_arm_video_path)
         encoded_video_arm = arm_loaded["encoded_video"]
@@ -219,7 +233,7 @@ def generate_video(
             generator=torch.Generator().manual_seed(seed),  # Set the seed for reproducibility
             output_type="latent"
         ).frames[0]
-    elif generate_type == "i2vwbw-demb-samerope-act":
+    elif generate_type in ("i2vwbw-demb-samerope-act", "i2vwbw-demb-samerope-act-pmcond"):
         action_condition = {}
         action_condition['arm_latent'] = encoded_video_arm
         action_condition['arm_mask'] = arm_mask
