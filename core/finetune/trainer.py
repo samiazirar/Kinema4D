@@ -332,7 +332,7 @@ class Trainer:
                 name=self.args.lr_scheduler,
                 optimizer=optimizer,
                 total_num_steps=total_training_steps,
-                num_warmup_steps=num_warmup_steps,
+                warmup_num_steps=num_warmup_steps,
             )
         else:
             lr_scheduler = get_scheduler(
