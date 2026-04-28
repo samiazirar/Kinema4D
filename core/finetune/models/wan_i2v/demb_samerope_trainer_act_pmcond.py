@@ -71,6 +71,42 @@ def _apply_wan_rotary(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch
     return _apply_wan_rotary_complex(hidden_states, freqs)
 
 
+def _scaled_dot_product_attention_realrotary(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+) -> torch.Tensor:
+    if os.environ.get("PATH_B_REAL_ROTARY") != "1":
+        return F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+
+    if attention_mask is not None:
+        raise RuntimeError("PATH_B realrotary expects unmasked SDPA so flash-attention stays on the tested kernel path.")
+
+    # cuDNN bf16 backward can segfault on the rotary-rotated Q/K tensors in the
+    # PATH_B realrotary path at Kinema4D training shapes. Pin this call to the
+    # flash backend and materialize dense contiguous inputs before dispatch.
+    query = query.contiguous()
+    key = key.contiguous()
+    value = value.contiguous()
+    with torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.FLASH_ATTENTION]):
+        return F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+
+
 class WanAttnProcessor2_0:
     def __init__(self):
         if not hasattr(F, "scaled_dot_product_attention"):
@@ -120,15 +156,21 @@ class WanAttnProcessor2_0:
             key_img = key_img.unflatten(2, (attn.heads, -1)).transpose(1, 2)
             value_img = value_img.unflatten(2, (attn.heads, -1)).transpose(1, 2)
 
-            hidden_states_img = F.scaled_dot_product_attention(
-                query, key_img, value_img, attn_mask=None, dropout_p=0.0, is_causal=False
+            hidden_states_img = _scaled_dot_product_attention_realrotary(
+                query,
+                key_img,
+                value_img,
+                attention_mask=None,
             )
             hidden_states_img = hidden_states_img.transpose(1, 2).flatten(2, 3)
             hidden_states_img = hidden_states_img.type_as(query)
 
         # for cross with text or self attention
-        hidden_states = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
+        hidden_states = _scaled_dot_product_attention_realrotary(
+            query,
+            key,
+            value,
+            attention_mask=attention_mask,
         )
         hidden_states = hidden_states.transpose(1, 2).flatten(2, 3) # B, N 35100, C 5120
         hidden_states = hidden_states.type_as(query)
@@ -891,11 +933,10 @@ class WanI2VDembSameRopeTrainer_act_pmcond(Trainer):
 
     @override
     def compute_loss(self, batch) -> torch.Tensor:
-        # cuDNN SDPA backward has a stride-handling bug in this PyTorch+cuDNN
-        # combo that emits NaN gradients on the very first backward through
-        # this model's rotary-rotated Q/K (we tested cuDNN with .contiguous()
-        # on Q/K — still NaN). Force the math backend; ~30% slower per step
-        # but numerically stable.
+        # Keep the global SDPA knobs explicit for reproducibility. The
+        # PATH_B realrotary self-attention path pins its own SDPA call to flash
+        # in WanAttnProcessor2_0 so it never re-enters the cuDNN backward kernel
+        # that crashes on rotary-rotated bf16 Q/K at training scale.
         import os as _os
         import torch.backends.cuda as _bcuda
         # PATH_B_ENABLE_CUDNN_SDP=1 lets the realrotary smoke try cuDNN again
