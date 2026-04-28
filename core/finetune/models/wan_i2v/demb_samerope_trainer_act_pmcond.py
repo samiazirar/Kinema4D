@@ -43,6 +43,34 @@ from diffusers.models.modeling_utils import ModelMixin
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
 
+def _apply_wan_rotary_complex(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    x_rotated = torch.view_as_complex(hidden_states.to(torch.float64).unflatten(3, (-1, 2)))
+    x_out = torch.view_as_real(x_rotated * freqs).flatten(3, 4)
+    return x_out.type_as(hidden_states)
+
+
+def _apply_wan_rotary_real_adjacent_pairs(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    x_pairs = hidden_states.to(torch.float64).unflatten(3, (-1, 2))
+    x_even = x_pairs[..., 0]
+    x_odd = x_pairs[..., 1]
+    cos = freqs.real
+    sin = freqs.imag
+    rotated = torch.stack(
+        (
+            x_even * cos - x_odd * sin,
+            x_even * sin + x_odd * cos,
+        ),
+        dim=-1,
+    )
+    return rotated.flatten(3, 4).contiguous().type_as(hidden_states)
+
+
+def _apply_wan_rotary(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    if os.environ.get("PATH_B_REAL_ROTARY") == "1":
+        return _apply_wan_rotary_real_adjacent_pairs(hidden_states, freqs)
+    return _apply_wan_rotary_complex(hidden_states, freqs)
+
+
 class WanAttnProcessor2_0:
     def __init__(self):
         if not hasattr(F, "scaled_dot_product_attention"):
@@ -79,14 +107,8 @@ class WanAttnProcessor2_0:
         value = value.unflatten(2, (attn.heads, -1)).transpose(1, 2)
 
         if rotary_emb is not None: # load during forward during self-attention, L232
-
-            def apply_rotary_emb(hidden_states: torch.Tensor, freqs: torch.Tensor):
-                x_rotated = torch.view_as_complex(hidden_states.to(torch.float64).unflatten(3, (-1, 2)))
-                x_out = torch.view_as_real(x_rotated * freqs).flatten(3, 4)
-                return x_out.type_as(hidden_states)
-
-            query = apply_rotary_emb(query, rotary_emb)
-            key = apply_rotary_emb(key, rotary_emb)
+            query = _apply_wan_rotary(query, rotary_emb)
+            key = _apply_wan_rotary(key, rotary_emb)
 
         # I2V task, for cross with first image
         hidden_states_img = None
