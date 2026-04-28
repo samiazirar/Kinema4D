@@ -557,7 +557,20 @@ class WanSameRopeWBWImageToVideoPipeline(WanImageToVideoPipeline):
         vae: AutoencoderKLWan,
         scheduler: FlowMatchEulerDiscreteScheduler,
     ):
-        super().__init__(tokenizer, text_encoder, image_encoder, image_processor, transformer, vae, scheduler)
+        # Use kwargs — installed diffusers WanImageToVideoPipeline.__init__ has
+        # a different positional order than this constructor (image_processor
+        # is last/keyword-only in 0.32+), so positional unpacking landed the
+        # CLIPImageProcessor in the vae slot at inference time and crashed
+        # with `'CLIPVisionConfig' object has no attribute 'scale_factor_temporal'`.
+        super().__init__(
+            tokenizer=tokenizer,
+            text_encoder=text_encoder,
+            image_encoder=image_encoder,
+            image_processor=image_processor,
+            transformer=transformer,
+            vae=vae,
+            scheduler=scheduler,
+        )
 
     def downsample_mask_exact(self, mask_orig, H_target, W_target, vae_scale_factor_temporal):
         """
