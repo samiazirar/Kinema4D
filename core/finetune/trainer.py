@@ -468,6 +468,12 @@ class Trainer:
             disable=not self.accelerator.is_local_main_process,
         )
 
+        # Running window of recent per-step losses for the avg_loss telemetry
+        # surfaced on tqdm and W&B. 100-step trailing mean smooths the very
+        # noisy per-step diffusion loss without losing recent signal.
+        from collections import deque
+        loss_window: deque[float] = deque(maxlen=100)
+
         accelerator = self.accelerator
         generator = torch.Generator(device=accelerator.device)
         if self.args.seed is not None:
@@ -515,9 +521,10 @@ class Trainer:
                     global_step += 1
                     self.__maybe_save_checkpoint(global_step)
 
-                logs["loss"] = loss.detach().item()
-                # logs["diff_loss"] = diff_loss.detach().item()
-                # logs["weighted_vrepa_loss"] = weighted_vrepa_loss.detach().item()
+                step_loss = loss.detach().item()
+                loss_window.append(step_loss)
+                logs["loss"] = step_loss
+                logs["avg_loss"] = sum(loss_window) / len(loss_window)
                 logs["lr"] = self.lr_scheduler.get_last_lr()[0]
                 progress_bar.set_postfix(logs)
 
