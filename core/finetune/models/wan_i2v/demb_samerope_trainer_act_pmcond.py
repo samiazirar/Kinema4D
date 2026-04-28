@@ -556,20 +556,26 @@ class WanSameRopeWBWImageToVideoPipeline(WanImageToVideoPipeline):
         transformer: WanTransformer3DModelDembSameRope,
         vae: AutoencoderKLWan,
         scheduler: FlowMatchEulerDiscreteScheduler,
+        transformer_2=None,
+        boundary_ratio=None,
+        expand_timesteps=False,
     ):
-        # Use kwargs — installed diffusers WanImageToVideoPipeline.__init__ has
-        # a different positional order than this constructor (image_processor
-        # is last/keyword-only in 0.32+), so positional unpacking landed the
-        # CLIPImageProcessor in the vae slot at inference time and crashed
-        # with `'CLIPVisionConfig' object has no attribute 'scale_factor_temporal'`.
+        # Forward as kwargs. The installed diffusers WanImageToVideoPipeline
+        # expects Wan2.2 two-stream args (transformer_2, boundary_ratio,
+        # expand_timesteps) on top of the 7-arg Wan2.1 signature; we pass
+        # benign defaults so the registered_modules check at
+        # diffusers/configuration_utils.py succeeds.
         super().__init__(
             tokenizer=tokenizer,
             text_encoder=text_encoder,
             image_encoder=image_encoder,
             image_processor=image_processor,
             transformer=transformer,
+            transformer_2=transformer_2,
             vae=vae,
             scheduler=scheduler,
+            boundary_ratio=boundary_ratio,
+            expand_timesteps=expand_timesteps,
         )
 
     def downsample_mask_exact(self, mask_orig, H_target, W_target, vae_scale_factor_temporal):
