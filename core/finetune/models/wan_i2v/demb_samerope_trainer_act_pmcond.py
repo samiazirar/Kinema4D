@@ -874,11 +874,40 @@ class WanI2VDembSameRopeTrainer_act_pmcond(Trainer):
         # this model's rotary-rotated Q/K (we tested cuDNN with .contiguous()
         # on Q/K — still NaN). Force the math backend; ~30% slower per step
         # but numerically stable.
+        import os as _os
         import torch.backends.cuda as _bcuda
-        _bcuda.enable_cudnn_sdp(False)
+        # PATH_B_ENABLE_CUDNN_SDP=1 lets the realrotary smoke try cuDNN again
+        # with the new real-valued rotary path that doesn't produce strided
+        # complex views.
+        _enable_cudnn = _os.environ.get("PATH_B_ENABLE_CUDNN_SDP") == "1"
+        _bcuda.enable_cudnn_sdp(_enable_cudnn)
         _bcuda.enable_flash_sdp(True)
         _bcuda.enable_mem_efficient_sdp(True)
         _bcuda.enable_math_sdp(True)
+        # PATH_B_USE_XFORMERS_SDPA=1 monkey-patches torch SDPA on rank 0 to
+        # call xformers.ops.memory_efficient_attention. Done once per process
+        # at the first compute_loss call. Falls through silently if xformers
+        # is not installed.
+        if _os.environ.get("PATH_B_USE_XFORMERS_SDPA") == "1" and not getattr(self, "_xformers_patched", False):
+            try:
+                import xformers.ops as _xops
+                _orig_sdpa = torch.nn.functional.scaled_dot_product_attention
+                def _xf_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
+                    if attn_mask is None and not is_causal and dropout_p == 0.0 and not enable_gqa:
+                        # xformers expects (B, S, H, D); torch SDPA gives (B, H, S, D).
+                        q_x = q.transpose(1, 2).contiguous()
+                        k_x = k.transpose(1, 2).contiguous()
+                        v_x = v.transpose(1, 2).contiguous()
+                        out = _xops.memory_efficient_attention(q_x, k_x, v_x, scale=scale)
+                        return out.transpose(1, 2).contiguous()
+                    return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa)
+                torch.nn.functional.scaled_dot_product_attention = _xf_sdpa
+                if self.accelerator.is_main_process:
+                    logger.info("[xformers] monkey-patched scaled_dot_product_attention (memory_efficient_attention)")
+            except Exception as _e:
+                if self.accelerator.is_main_process:
+                    logger.warning(f"[xformers] not available, continuing with stock SDPA: {_e}")
+            self._xformers_patched = True
         # One-shot diagnostic on rank 0: which SDPA backends are enabled and
         # what does PyTorch select for a representative bf16 Q/K/V shape from
         # this model? Lets us tell whether flash is silently falling back to
