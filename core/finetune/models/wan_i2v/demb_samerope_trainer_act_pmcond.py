@@ -860,6 +860,32 @@ class WanI2VDembSameRopeTrainer_act_pmcond(Trainer):
         _bcuda.enable_flash_sdp(True)
         _bcuda.enable_mem_efficient_sdp(True)
         _bcuda.enable_math_sdp(True)
+        # One-shot diagnostic on rank 0: which SDPA backends are enabled and
+        # what does PyTorch select for a representative bf16 Q/K/V shape from
+        # this model? Lets us tell whether flash is silently falling back to
+        # math (which would explain the 25 s/step floor).
+        if not getattr(self, "_sdpa_backend_logged", False) and self.accelerator.is_main_process:
+            logger.info(
+                "[SDPA] cuDNN=%s flash=%s mem_eff=%s math=%s",
+                _bcuda.cudnn_sdp_enabled(),
+                _bcuda.flash_sdp_enabled(),
+                _bcuda.mem_efficient_sdp_enabled(),
+                _bcuda.math_sdp_enabled(),
+            )
+            with torch.inference_mode():
+                _q = torch.randn(1, 32, 1024, 128, dtype=torch.bfloat16, device=self.accelerator.device)
+                _k = torch.randn_like(_q)
+                _v = torch.randn_like(_q)
+                with torch.nn.attention.sdpa_kernel(
+                    [
+                        torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+                        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+                        torch.nn.attention.SDPBackend.MATH,
+                    ]
+                ):
+                    _ = torch.nn.functional.scaled_dot_product_attention(_q, _k, _v)
+                logger.info("[SDPA] probe forward ok on (1,32,1024,128) bf16")
+            self._sdpa_backend_logged = True
         prompt_embedding = batch["prompt_embedding"].to(self.components.transformer.dtype)
         latent = batch["encoded_videos"].to(self.components.transformer.dtype) # rgb image and point map concated at width dim, so will not break the original linear proj of rgb image
         images = batch["images"] # the first-frame image and uniform pointmap concated at width dim
