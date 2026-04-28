@@ -65,10 +65,64 @@ def _apply_wan_rotary_real_adjacent_pairs(hidden_states: torch.Tensor, freqs: to
     return rotated.flatten(3, 4).contiguous().type_as(hidden_states)
 
 
+def _apply_wan_rotary_real_fast(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    # bf16-friendly rotary: fp32 cos/sin, no float64 round-trip, contiguous out.
+    # Keeps Q/K stride pattern the SDPA dispatcher needs to pick flash backward.
+    orig_dtype = hidden_states.dtype
+    cos = freqs.real.to(torch.float32)
+    sin = freqs.imag.to(torch.float32)
+    x = hidden_states.to(torch.float32).unflatten(3, (-1, 2))
+    x_even = x[..., 0]
+    x_odd = x[..., 1]
+    rot_even = x_even * cos - x_odd * sin
+    rot_odd = x_even * sin + x_odd * cos
+    out = torch.stack((rot_even, rot_odd), dim=-1).flatten(3, 4)
+    return out.to(orig_dtype).contiguous()
+
+
 def _apply_wan_rotary(hidden_states: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    if os.environ.get("PATH_B_FAST_ATTN") == "1":
+        return _apply_wan_rotary_real_fast(hidden_states, freqs)
     if os.environ.get("PATH_B_REAL_ROTARY") == "1":
         return _apply_wan_rotary_real_adjacent_pairs(hidden_states, freqs)
     return _apply_wan_rotary_complex(hidden_states, freqs)
+
+
+_FAST_ATTN_PROBED = False
+
+
+def _maybe_log_fast_attn_probe(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+    global _FAST_ATTN_PROBED
+    if _FAST_ATTN_PROBED:
+        return
+    _FAST_ATTN_PROBED = True
+    try:
+        logger.info(
+            "[FAST_ATTN] q.shape=%s q.stride=%s q.contig=%s dtype=%s",
+            tuple(query.shape), tuple(query.stride()), query.is_contiguous(), query.dtype,
+        )
+        logger.info(
+            "[FAST_ATTN] k.shape=%s k.stride=%s k.contig=%s",
+            tuple(key.shape), tuple(key.stride()), key.is_contiguous(),
+        )
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as _p:
+            with torch.nn.attention.sdpa_kernel(
+                [
+                    torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+                    torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+                ]
+            ):
+                _ = F.scaled_dot_product_attention(
+                    query.detach(), key.detach(), value.detach(),
+                    attn_mask=None, dropout_p=0.0, is_causal=False,
+                )
+        kernels = sorted({
+            evt.key for evt in _p.key_averages()
+            if any(tok in evt.key.lower() for tok in ("flash", "attention", "efficient"))
+        })
+        logger.info("[FAST_ATTN] selected kernels: %s", kernels[:10])
+    except Exception as exc:
+        logger.warning("[FAST_ATTN] probe failed: %s", exc)
 
 
 def _scaled_dot_product_attention_realrotary(
@@ -77,33 +131,38 @@ def _scaled_dot_product_attention_realrotary(
     value: torch.Tensor,
     attention_mask: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    if os.environ.get("PATH_B_REAL_ROTARY") != "1":
+    fast_attn = os.environ.get("PATH_B_FAST_ATTN") == "1"
+    real_rotary = os.environ.get("PATH_B_REAL_ROTARY") == "1"
+    if not (fast_attn or real_rotary):
         return F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=attention_mask,
-            dropout_p=0.0,
-            is_causal=False,
+            query, key, value,
+            attn_mask=attention_mask, dropout_p=0.0, is_causal=False,
         )
 
     if attention_mask is not None:
-        raise RuntimeError("PATH_B realrotary expects unmasked SDPA so flash-attention stays on the tested kernel path.")
+        # Mask present → can't pin flash; let dispatcher handle it but keep flags up.
+        return F.scaled_dot_product_attention(
+            query, key, value,
+            attn_mask=attention_mask, dropout_p=0.0, is_causal=False,
+        )
 
-    # cuDNN bf16 backward can segfault on the rotary-rotated Q/K tensors in the
-    # PATH_B realrotary path at Kinema4D training shapes. Pin this call to the
-    # flash backend and materialize dense contiguous inputs before dispatch.
     query = query.contiguous()
     key = key.contiguous()
     value = value.contiguous()
-    with torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.FLASH_ATTENTION]):
+
+    if fast_attn:
+        _maybe_log_fast_attn_probe(query, key, value)
+        backends = [
+            torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+            torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+        ]
+    else:
+        backends = [torch.nn.attention.SDPBackend.FLASH_ATTENTION]
+
+    with torch.nn.attention.sdpa_kernel(backends):
         return F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=None,
-            dropout_p=0.0,
-            is_causal=False,
+            query, key, value,
+            attn_mask=None, dropout_p=0.0, is_causal=False,
         )
 
 
