@@ -481,6 +481,19 @@ class Trainer:
         self.state.generator = generator
 
         free_memory()
+
+        # Per-step telemetry helpers. Timings use perf_counter with a CUDA
+        # sync at the boundaries we care about (forward, backward, optimizer
+        # step) so they're not understated by async kernel launches. Data-load
+        # time is the wall time between the previous iter's end and the next
+        # batch landing — this captures DataLoader prefetch starvation.
+        import time
+        def _cuda_sync() -> None:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+        prev_iter_end = time.perf_counter()
+
         for epoch in range(first_epoch, self.args.train_epochs):
             logger.debug(f"Starting epoch ({epoch + 1}/{self.args.train_epochs})")
             self.components.transformer.train()
@@ -490,11 +503,27 @@ class Trainer:
                 logger.debug(f"Starting step {step + 1}")
                 logs = {}
 
+                # data-loader time = wall time from end of previous step's
+                # opt.step() to the moment we got the next batch.
+                t_dataload = time.perf_counter() - prev_iter_end
+
+                # Reset peak-VRAM counters so per-step max_memory_allocated()
+                # reflects only this step's allocations.
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+
                 with accelerator.accumulate(models_to_accumulate):
                     # These weighting schemes use a uniform timestep sampling and instead post-weight the loss
+                    _cuda_sync()
+                    t_fwd_start = time.perf_counter()
                     loss = self.compute_loss(batch)
-                    # loss, diff_loss, weighted_vrepa_loss = self.compute_loss(batch)
+                    _cuda_sync()
+                    t_fwd = time.perf_counter() - t_fwd_start
+
+                    t_bwd_start = time.perf_counter()
                     accelerator.backward(loss)
+                    _cuda_sync()
+                    t_bwd = time.perf_counter() - t_bwd_start
 
                     if accelerator.sync_gradients:
                         if accelerator.distributed_type == DistributedType.DEEPSPEED:
@@ -511,9 +540,12 @@ class Trainer:
 
                         logs["grad_norm"] = grad_norm
 
+                    t_opt_start = time.perf_counter()
                     self.optimizer.step()
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad()
+                    _cuda_sync()
+                    t_opt = time.perf_counter() - t_opt_start
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
@@ -526,7 +558,17 @@ class Trainer:
                 logs["loss"] = step_loss
                 logs["avg_loss"] = sum(loss_window) / len(loss_window)
                 logs["lr"] = self.lr_scheduler.get_last_lr()[0]
+                logs["time/forward_s"] = t_fwd
+                logs["time/backward_s"] = t_bwd
+                logs["time/optimizer_s"] = t_opt
+                logs["time/dataload_s"] = t_dataload
+                logs["time/step_s"] = t_fwd + t_bwd + t_opt + t_dataload
+                if torch.cuda.is_available():
+                    logs["mem/alloc_gb"] = torch.cuda.memory_allocated() / 1024**3
+                    logs["mem/reserved_gb"] = torch.cuda.memory_reserved() / 1024**3
+                    logs["mem/peak_alloc_gb"] = torch.cuda.max_memory_allocated() / 1024**3
                 progress_bar.set_postfix(logs)
+                prev_iter_end = time.perf_counter()
 
                 # Maybe run validation
                 should_run_validation = self.args.do_validation and global_step % self.args.validation_steps == 0
