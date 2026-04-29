@@ -86,6 +86,7 @@ def generate_video(
     seed: int = 42,
     fps: int = 16,
     mode: str = 'xyz',
+    lora_scale: float = 1.0,
 ):
     """
     Generates a video based on the given prompt and saves it to the specified path.
@@ -214,7 +215,13 @@ def generate_video(
     if lora_path:
         print('loading lora')
         pipe.load_lora_weights(lora_path, weight_name="pytorch_lora_weights.safetensors")
-        pipe.fuse_lora(components=["transformer"], lora_scale=0.5)
+        # lora_scale=1.0 matches the alpha/r=0.5 PEFT scaling already applied
+        # during training (see trainer.py LoraConfig r=64 alpha=32). The vendor
+        # default 0.5 stacked on top of alpha/r=0.5 attenuated the LoRA delta
+        # to 0.25× — observed as ~½-magnitude predicted XYZ latents (std≈0.82
+        # vs target std≈1.42) on the smoke10 ckpt-40 inference, which decoded
+        # to a near-uniform right-half "blank" output. Keep override path.
+        pipe.fuse_lora(components=["transformer"], lora_scale=lora_scale)
 
     pipe.to("cuda")
 

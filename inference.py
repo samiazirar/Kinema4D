@@ -233,7 +233,8 @@ def main(args):
                 num_videos_per_prompt=1,
                 dtype=torch.bfloat16,
                 seed=42,
-                mode=args.mode
+                mode=args.mode,
+                lora_scale=args.lora_scale,
             )
             save_pointmap(latent, output_path.replace('.mp4', '.pkl'), image_path, args.mode)
 
@@ -249,5 +250,16 @@ if __name__ == "__main__":
     parser.add_argument("--type", type=str, default="condpm-i2dpm", help="i2dpm or condpm-i2dpm")
     parser.add_argument("--lora_path", type=str, default=None, help="The path of the LoRA weights to be used")
     parser.add_argument("--lora_rank", type=int, default=64, help="The rank of the LoRA weights to be used")
+    parser.add_argument(
+        "--lora_scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Scale passed to pipe.fuse_lora. Default 1.0 matches the PEFT "
+            "alpha/r=0.5 scaling applied at training; the vendor default 0.5 "
+            "double-attenuated the LoRA delta and produced near-blank predicted "
+            "XYZ latents."
+        ),
+    )
     args = parser.parse_args()
     main(args)
