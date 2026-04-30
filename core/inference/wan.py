@@ -175,11 +175,19 @@ def generate_video(
         image_path = image_path.replace("mp4", "png")
         image = load_image(image=image_path)
 
-        arm_video_path = image_or_video_path.replace("videos", "mask_videos")
         encoded_arm_video_path = image_or_video_path.replace("videos", "mask_video_latents")
         encoded_arm_video_path = encoded_arm_video_path.replace("mp4", "safetensors")
         encoded_arm_pm_path = image_or_video_path.replace("videos", "mask_pointmap_latents")
         encoded_arm_pm_path = encoded_arm_pm_path.replace("mp4", "pt")
+        # arm_mask must come from the same source the trainer uses
+        # (core/finetune/datasets/wan_dataset_act.py:131,201): rasterized
+        # contact-flow at arm_masks_npy/<clip>.npy ([F,H,W,1] uint8 {0,1}).
+        # The previous mp4_array_to_binary_mask path read mask_videos/*.mp4 —
+        # the I2V-seed RGB rendering of the full robot arm — and binarised
+        # H.264-compressed pixels, producing a fat OOD silhouette that drove
+        # predicted frames to dataset-mean grey.
+        arm_mask_path = image_or_video_path.replace("videos", "arm_masks_npy")
+        arm_mask_path = arm_mask_path.replace("mp4", "npy")
 
         prompt = ''
 
@@ -198,9 +206,9 @@ def generate_video(
         encoded_video_arm = torch.concat([encoded_video_arm[:, :13, :, :], encoded_pm_arm[:, :13, :, :]], -1) # 13 denotes the first 13 VAE-compressed latents, corresponding to original first 49 frames
         encoded_video_arm = encoded_video_arm.unsqueeze(0)
 
-        arm_video_array = load_mp4_to_numpy(arm_video_path)
-        arm_mask = mp4_array_to_binary_mask(arm_video_array)
+        arm_mask = np.load(arm_mask_path)
         arm_mask = torch.from_numpy(arm_mask).to(torch.float32).unsqueeze(0)
+        print(f"Loaded arm_mask from {arm_mask_path} shape={tuple(arm_mask.shape)}")
     else:
         raise NotImplementedError
 
