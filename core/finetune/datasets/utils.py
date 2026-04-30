@@ -119,36 +119,12 @@ def pad_frames(frames: np.ndarray, target_F: int = 49) -> np.ndarray:
     return np.concatenate([frames, rev[:need]], axis=0)
     
 def load_images_from_videos(videos_path: List[Path]) -> List[Path]:
-    first_frames_dir = videos_path[0].parent.parent / "first_frames"
-    first_frames_dir.mkdir(exist_ok=True)
-
-    first_frame_paths = []
-    for video_path in videos_path:
-        frame_path = first_frames_dir / f"{video_path.stem}.png"
-        if frame_path.exists():
-            first_frame_paths.append(frame_path)
-            continue
-
-        # Open video
-        cap = cv2.VideoCapture(str(video_path))
-
-        # Read first frame
-        ret, frame = cap.read()
-        if not ret:
-            raise RuntimeError(f"Failed to read video: {video_path}")
-
-        # Save frame as PNG with same name as video
-        cv2.imwrite(str(frame_path), frame)
-        logging.info(f"Saved first frame to {frame_path}")
-
-        # Release video capture
-        cap.release()
-
-        first_frame_paths.append(frame_path)
-
-    return first_frame_paths
-
-
+    # Returns the mp4 paths themselves rather than materializing a parallel
+    # first_frames/<clip>.png cache. preprocess_image_with_resize() detects
+    # mp4 inputs and decodes frame 0 inline using decord — avoids the
+    # OpenCV-VideoCapture frame-0 read that would 30s-timeout on Lustre and
+    # leave silent gaps in the image cache.
+    return list(videos_path)
 ##########  preprocessors  ##########
 
 
@@ -173,6 +149,14 @@ def preprocess_image_with_resize(
     """
     if isinstance(image_path, str):
         image_path = Path(image_path)
+    if image_path.suffix.lower() == ".mp4":
+        # Decode frame 0 directly from the source mp4 with decord — much
+        # faster than OpenCV-VideoCapture on Lustre and removes the need
+        # for a parallel first_frames/<clip>.png cache.
+        reader = decord.VideoReader(uri=image_path.as_posix(), width=width, height=height)
+        image = reader[0]
+        # decord with torch bridge returns a torch.Tensor [H, W, C] uint8.
+        return image.float().permute(2, 0, 1).contiguous()
     image = imageio.imread(image_path.as_posix())
     # TODO: double check why there is error when using the below pipeline to load: libpng error: bad parameters to zlib
     # image = cv2.imread(str(image_path))
